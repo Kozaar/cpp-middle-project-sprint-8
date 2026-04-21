@@ -1,12 +1,15 @@
 #include "clang/ASTMatchers/ASTMatchFinder.h"
 #include "clang/ASTMatchers/ASTMatchers.h"
-#include "clang/Frontend/FrontendActions.h"
 #include "clang/Rewrite/Core/Rewriter.h"
-#include "clang/Tooling/CommonOptionsParser.h"
 #include "clang/Tooling/Refactoring.h"
 #include "clang/Tooling/Tooling.h"
-#include "llvm/Support/CommandLine.h"
 
+#include <clang/AST/DeclBase.h>
+#include <clang/AST/Type.h>
+#include <clang/Basic/AttrKinds.h>
+#include <clang/Basic/LangOptions.h>
+#include <clang/Basic/TokenKinds.h>
+#include <clang/Lex/Lexer.h>
 #include <unordered_set>
 
 #include "RefactorTool.h"
@@ -14,8 +17,6 @@
 using namespace clang;
 using namespace clang::ast_matchers;
 using namespace clang::tooling;
-
-static llvm::cl::OptionCategory ToolCategory("refactor-tool options");
 
 // Метод run вызывается для каждого совпадения с матчем.
 // Мы проверяем тип совпадения по bind-именам и применяем рефакторинг.
@@ -27,18 +28,18 @@ void RefactorHandler::run(const MatchFinder::MatchResult &Result) {
         handle_nv_dtor(Dtor, Diag, SM);
     }
 
-    if (const auto *Method = Result.Nodes.getNodeAs<CXXMethodDecl>("methodDecl");
-        Method && Method->size_overridden_methods() > 0 && !Method->hasAttr<OverrideAttr>()) {
+    if (const auto *Method = Result.Nodes.getNodeAs<CXXMethodDecl>("missingOverride")) {
         handle_miss_override(Method, Diag, SM);
     }
 
-    if (const auto *LoopVar = Result.Nodes.getNodeAs<VarDecl>("VarDecl")) {
+    if (const auto *LoopVar = Result.Nodes.getNodeAs<VarDecl>("loopVar")) {
         handle_crange_for(LoopVar, Diag, SM);
     }
 }
 
+// обработка случая невиртуального деструктора
 void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsEngine &Diag, SourceManager &SM) {
-    if (!Dtor || Dtor->isVirtual() || Dtor->isImplicit()) {
+    if (!Dtor || Dtor->isVirtual() || Dtor->isImplicit() || !Dtor->isCanonicalDecl()) {
         return;
     }
 
@@ -64,16 +65,82 @@ void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsE
     Diag.Report(Dtor->getLocation(), DiagID);
 }
 
-// todo: необходимо реализовать обработку случая отсутствие override
+// обработка случая отсутствия override
 void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, DiagnosticsEngine &Diag, SourceManager &SM) {
-    // Реализуйте Ваш код ниже
+    if (!Method || Method->isImplicit() || (Method->getKind() == Decl::CXXDestructor) || !Method->isCanonicalDecl()) {
+        return;
+    }
+
+    auto methodLoc = Method->getNameInfo().getEndLoc();
+    if (methodLoc.isInvalid() || !SM.isWrittenInMainFile(methodLoc)) {
+        return;
+    }
+
+    if (!overrideMethodLocations.insert(methodLoc.getRawEncoding()).second) {
+        return;
+    }
+
+    auto typeInfo = Method->getTypeSourceInfo();
+    if (!typeInfo) {
+        return;
+    }
+
+    auto typeLoc = typeInfo->getTypeLoc();
+    if (typeLoc.isNull()) {
+        return;
+    }
+
+    auto endLoc = typeLoc.getEndLoc();
+    if (endLoc.isInvalid()) {
+        return;
+    }
+
+    auto insertLoc = Lexer::getLocForEndOfToken(endLoc, 0, SM, LangOptions());
+
+    if (Rewrite.InsertTextAfter(insertLoc, " override")) {
+        return;
+    }
+
     const unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "Объявлен метод");
     Diag.Report(Method->getLocation(), DiagID);
 }
 
-// todo: необходимо реализовать обработку случая отсутствие & в range-for
+// обработка случая отсутствия & в range-for
 void RefactorHandler::handle_crange_for(const VarDecl *LoopVar, DiagnosticsEngine &Diag, SourceManager &SM) {
-    // Реализуйте Ваш код ниже
+    if (!LoopVar) {
+        return;
+    }
+
+    auto loc = LoopVar->getLocation();
+    if (loc.isInvalid() || !SM.isWrittenInMainFile(loc)) {
+        return;
+    }
+
+    auto varType = LoopVar->getType();
+    if (!varType.isConstQualified() || varType->isReferenceType() || varType->isPointerType() ||
+        varType->isFundamentalType()) {
+        return;
+    }
+
+    const TypeSourceInfo *typeInfo = LoopVar->getTypeSourceInfo();
+    if (!typeInfo) {
+        return;
+    }
+
+    auto typeLoc = typeInfo->getTypeLoc();
+    if (typeLoc.isNull()) {
+        return;
+    }
+
+    auto endTypeLoc = typeLoc.getEndLoc();
+    if (endTypeLoc.isInvalid()) {
+        return;
+    }
+
+    auto insertLoc = Lexer::getLocForEndOfToken(endTypeLoc, 0, SM, LangOptions());
+
+    Rewrite.InsertTextAfter(insertLoc, "&");
+
     const unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "Объявлена переменная");
     Diag.Report(LoopVar->getLocation(), DiagID);
 }
@@ -88,20 +155,23 @@ void RefactorHandler::handle_crange_for(const VarDecl *LoopVar, DiagnosticsEngin
     }
 */
 auto NvDtorMatcher() {
-    // return cxxDestructorDecl(unless(isVirtual()), ofClass(cxxRecordDecl(isDefinition()))).bind("nonVirtualDtor");
+    // ищем базовый класс у наследника и проверяем виртуальный ли у него деструктор
     return cxxRecordDecl(isDefinition(),
                          hasDirectBase(cxxBaseSpecifier(hasType(cxxRecordDecl(has(
                              cxxDestructorDecl(unless(isVirtual()), unless(isImplicit())).bind("nonVirtualDtor")))))));
 }
 
 auto NoOverrideMatcher() {
-    // todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска методов без override
-    return cxxMethodDecl().bind("methodDecl");
+    return cxxMethodDecl(isOverride(), unless(isImplicit()), unless(hasAttr(clang::attr::Override)))
+        .bind("missingOverride");
 }
 
 auto NoRefConstVarInRangeLoopMatcher() {
     // todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска range-for без &
-    return varDecl().bind("VarDecl");
+    return cxxForRangeStmt(
+        hasLoopVariable(varDecl(hasType(qualType(isConstQualified(), unless(hasCanonicalType(referenceType())),
+                                                 unless(hasCanonicalType(pointerType())))))
+                            .bind("loopVar")));
 }
 
 // Конструктор принимает Rewriter для изменения кода.
@@ -131,18 +201,4 @@ void CodeRefactorAction::EndSourceFileAction() {
     if (RewriterForCodeRefactor.overwriteChangedFiles()) {
         llvm::errs() << "Error applying changes to files.\n";
     }
-}
-
-int main(int argc, const char **argv) {
-    // Парсер опций: Обрабатывает флаги командной строки, компиляционные базы данных.
-    auto ExpectedParser = CommonOptionsParser::create(argc, argv, ToolCategory);
-    if (!ExpectedParser) {
-        llvm::errs() << ExpectedParser.takeError();
-        return 1;
-    }
-    CommonOptionsParser &OptionsParser = ExpectedParser.get();
-    // Создаем ClangTool
-    ClangTool Tool(OptionsParser.getCompilations(), OptionsParser.getSourcePathList());
-    // Запускаем RefactorAction.
-    return Tool.run(newFrontendActionFactory<CodeRefactorAction>().get());
 }

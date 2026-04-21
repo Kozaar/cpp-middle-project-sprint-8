@@ -25,17 +25,22 @@
 set(CMAKE_BUILD_TYPE Debug)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_executable(refactor_tool RefactorTool.cpp)
+add_library(refactor_tool_impl STATIC
+  RefactorTool.cpp
+)
+
+target_link_libraries(refactor_tool_impl PRIVATE clangTooling clangBasic clangASTMatchers)
+
+add_executable(refactor_tool main.cpp)
+
+target_link_libraries(refactor_tool PRIVATE refactor_tool_impl)
 
 # Configure include directories for 'plugin'
 target_include_directories(
-  refactor_tool
-  PRIVATE
+  refactor_tool_impl
+  PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/../include"
 )
-
-target_link_libraries(refactor_tool PRIVATE clangTooling clangBasic clangASTMatchers)
-
 
 # # CONFIGURE THE PLUGIN LIBRARIES
 # # ==============================
