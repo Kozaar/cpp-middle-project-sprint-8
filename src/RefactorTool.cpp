@@ -167,7 +167,6 @@ auto NoOverrideMatcher() {
 }
 
 auto NoRefConstVarInRangeLoopMatcher() {
-    // todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска range-for без &
     return cxxForRangeStmt(
         hasLoopVariable(varDecl(hasType(qualType(isConstQualified(), unless(hasCanonicalType(referenceType())),
                                                  unless(hasCanonicalType(pointerType())))))
